@@ -270,6 +270,83 @@ class FactLedger(Star):
                 return self._CN_NUM[raw]
         return 1
 
+    _PRACTICE_TEXT_RE = re.compile(r"(第[一二两三四五六七八九十\d]+趟)|([一二两三四五六七八九十\d]+)\s*(?:趟|圈|组|轮)|(?:走完|练完|练了|走了一趟)")
+    _CN_SMALL = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5,
+                 "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+    def _text_num(self, raw: str) -> int:
+        raw = str(raw or "").strip()
+        if raw.isdigit():
+            return max(1, int(raw))
+        return self._CN_SMALL.get(raw, 1)
+
+    @filter.on_llm_response()
+    async def auto_record_practice(self, event: AstrMessageEvent, resp: Any) -> None:
+        """兜底：模型没调 fact_ledger_practice 时，从她自己的回复里识别练习。"""
+        try:
+            if getattr(resp, "role", "") != "assistant":
+                return
+            if getattr(resp, "tools_call_name", None) or getattr(resp, "tools_call_extra_content", None):
+                return
+            text = str(getattr(resp, "completion_text", "") or "")
+            if not text:
+                return
+            if any(w in text for w in ("没走", "没练", "不想练", "不练了")):
+                return
+            skills = {
+                k: v for k, v in (self._data.get("metrics") or {}).items()
+                if str(v.get("rule")) == "skill"
+            }
+            if not skills:
+                return
+            turn = self._turn_id(event)
+            today = ledger.now_local().date().isoformat()
+            for key, metric in skills.items():
+                if turn and self._practice_turns.get(key) == turn:
+                    continue
+                label = str(metric.get("label") or "")
+                kw = "".join(ch for ch in label if ch not in "穿练走的路了习")
+                if len(skills) > 1 and kw and kw not in text:
+                    continue
+                if not self._PRACTICE_TEXT_RE.search(text):
+                    continue
+                sessions = 1
+                trip_no = 0
+                hits = re.findall(r"第([一二两三四五六七八九十\d]+)趟", text)
+                if hits:
+                    nums = [self._text_num(x) for x in hits]
+                    trip_no = max(nums)
+                    sessions = min(10, len(hits))
+                    last_no = int(metric.get("last_trip_no") or 0)
+                    if metric.get("last_trip_date") == today and trip_no <= last_no:
+                        continue
+                else:
+                    counted = re.findall(r"([一二两三四五六七八九十\d]+)\s*(?:趟|圈|组|轮)", text)
+                    if counted:
+                        sessions = min(10, max(self._text_num(x) for x in counted))
+                snippet = text.replace("\n", " ")[:60]
+                entry = None
+                async with self._lock:
+                    entry = ledger.practice(
+                        metric, sessions=sessions,
+                        reason=f"自动识别：{snippet}",
+                        evidence=f"{ledger.now_local():%Y-%m-%d %H:%M} 回复内容",
+                        max_history=self._history_max,
+                    )
+                    if entry:
+                        self._save()
+                if not entry:
+                    continue
+                if turn:
+                    self._practice_turns[key] = turn
+                if trip_no:
+                    metric["last_trip_no"] = trip_no
+                    metric["last_trip_date"] = today
+                    self._save()
+                logger.info(f"{LOG} 自动识别练习：{key} +{entry['delta']}（第 {trip_no} 趟）" if trip_no else f"{LOG} 自动识别练习：{key} +{entry['delta']}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{LOG} 自动识别练习失败: {exc}")
+
     async def _record_practice(
         self, event: AstrMessageEvent, key: str, sessions: int, note: str
     ) -> tuple[str, dict[str, Any] | None]:
