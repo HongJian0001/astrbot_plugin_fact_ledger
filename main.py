@@ -90,9 +90,10 @@ LEDGER_RULES = (
     "主人让她练、她确认做了（「你去练一下」→「我走完了」）→ 记一次；"
     "主人说他自己做了（「我今天穿高跟鞋走了半小时」）→ 那是主人的经历，**不算她的练习，不要记**。"
     "只提到、计划、假设、回忆都不算；她说「我练了」但没细说也算一次。同一轮最多记一次。"
-    "**按趟计数**：她每完成一趟/一次/一组就要记一次。一轮里说了几趟就传 sessions=几"
-    "（「第三趟」传 1，「第四趟、第五趟」传 2，「来回走了五趟」传 5）；"
-    "每趟只记一次，不要重复记上一轮已经说过的趟数，也不要等主人问才记。"
+    "**按实际练习量记**：她自己判断这一轮完成了多少次练习，就传多少 sessions。"
+    "「走了一趟/一圈/一次」=1，「走了五趟」=5，「练了三组」=3；"
+    "只说「练了/走完了」没细说也算 1 次；练了半小时、一小时这种按 1 次算（时长不等于次数）。"
+    "同一次练习不要跨轮重复记（上一轮已经说过的次数不要重复）；也不要等主人问才记。"
     "**记完必须说出来**：调用 fact_ledger_practice 成功后，要用一句话自然告诉主人"
     "（练了什么、熟练度从多少到多少、离下一级还差多少），不能只调工具不吭声。"
     "**可以主动练**：如果她结合「已练次数 + 上次练是几天前 + 频率参考」觉得自己该练了，"
@@ -257,8 +258,8 @@ class FactLedger(Star):
     def _infer_sessions(self, note: str) -> int:
         """从「走了五趟」「第四趟、第五趟」里推断这一轮练了几趟。"""
         text = str(note or "")
-        patterns = re.findall(r"([0-9一二两三四五六七八九十]+)\s*(?:趟|次|组)", text)
-        hits = re.findall(r"(?:趟|次|组)", text)
+        patterns = re.findall(r"([0-9一二两三四五六七八九十]+)\s*(?:趟|次|组|圈|轮)", text)
+        hits = re.findall(r"(?:趟|次|组|圈|轮)", text)
         if len(hits) >= 2:
             return len(hits)
         if len(patterns) == 1:
@@ -278,7 +279,8 @@ class FactLedger(Star):
             return f"没有名为 {key} 的技能。", None
         if str(metric.get("rule")) != "skill":
             return f"{metric.get('label')} 不是技能指标。", None
-        sessions = max(1, int(sessions or 1), self._infer_sessions(note))
+        sessions = max(1, min(10, int(sessions or 1)))
+        sessions = max(sessions, min(10, self._infer_sessions(note)))
         turn = self._turn_id(event)
         if turn and self._practice_turns.get(key) == turn:
             return f"这一轮已经给「{metric.get('label')}」记过一次了。", None
