@@ -471,7 +471,7 @@ SKILL_LEVELS = (
     (20.0, "生疏"),
     (45.0, "入门"),
     (70.0, "熟练"),
-    (90.0, "精通"),
+    (99.0, "精通"),
     (100.0, "掌握"),
 )
 #: 单次练习的基础增益（按次数计，越往后越慢）
@@ -490,6 +490,17 @@ def skill_level(metric: dict[str, Any], value: float | None = None) -> tuple[str
             return name, lower, upper
         lower = upper
     return "掌握", 90.0, 100.0
+
+
+def skill_next(metric: dict[str, Any], value: float | None = None) -> tuple[str, float] | None:
+    """返回 (下一等级名, 进入下一等级所需的熟练度)。满 100 返回 None。"""
+    name, _lo, hi = skill_level(metric, value)
+    for idx, (_upper, level_name) in enumerate(SKILL_LEVELS):
+        if level_name == name:
+            if idx + 1 < len(SKILL_LEVELS):
+                return SKILL_LEVELS[idx + 1][1], hi + 1.0
+            return None
+    return None
 
 
 def practice(

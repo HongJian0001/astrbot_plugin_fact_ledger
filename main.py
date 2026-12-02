@@ -336,6 +336,7 @@ class FactLedger(Star):
                     if entry:
                         self._save()
                 if not entry:
+                    logger.info(f"{LOG} 识别到练习但未增加（可能今天练够了或已掌握）：{key}")
                     continue
                 if turn:
                     self._practice_turns[key] = turn
@@ -388,18 +389,13 @@ class FactLedger(Star):
             await self._write_skill_memory(key, metric, "mastered")
         level, _lo, _hi = ledger.skill_level(metric)
         current = float(metric.get("value") or 0.0)
-        nxt = None
-        levels = list(ledger.SKILL_LEVELS)
-        for idx, (upper, _name) in enumerate(levels):
-            if current <= upper and idx + 1 < len(levels):
-                nxt = (levels[idx + 1][0], levels[idx + 1][1])
-                break
+        nxt = ledger.skill_next(metric, current)
         text = (
             f"{metric.get('label')} 熟练度 {float(entry['from']):g} → {float(entry['to']):g}"
             f"（+{float(entry['delta']):g}），当前等级 {level}，已练 {metric.get('practice_count')} 次"
         )
         if nxt:
-            text += f"，距「{nxt[1]}」还差 {nxt[0] - current:g} 点"
+            text += f"，距「{nxt[0]}」还差 {max(0.0, nxt[1] - current):g} 点"
         text += "。"
         if level != old_level:
             text += f"（升级：{old_level} → {level}）"
@@ -1522,15 +1518,9 @@ class FactLedger(Star):
             lines.append("")
             lines.append(f"· {item.get('label')}（{key}）")
             lines.append(f"  熟练度 {ledger.fmt(item)}/100  {bar}  {level}")
-            nxt = None
-            levels = list(ledger.SKILL_LEVELS)
-            for idx, (upper, _name) in enumerate(levels):
-                if value <= upper:
-                    if idx + 1 < len(levels):
-                        nxt = (levels[idx + 1][0], levels[idx + 1][1])  # (上限, 名称)
-                    break
+            nxt = ledger.skill_next(item, value)
             if nxt:
-                lines.append(f"  距「{nxt[1]}」还差 {nxt[0] - value:g} 点")
+                lines.append(f"  距「{nxt[0]}」还差 {max(0.0, nxt[1] - value):g} 点")
             else:
                 lines.append("  已完全掌握")
             lines.append(f"  已练 {item.get('practice_count') or 0} 次")
