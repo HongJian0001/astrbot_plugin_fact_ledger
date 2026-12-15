@@ -1068,11 +1068,13 @@ class FactLedger(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"{LOG} 保存穿搭图失败: {exc}")
 
-    def _format_outfit(self) -> str:
+    def _format_outfit(self, show_private: bool = False) -> str:
         lines = ["👗 当前穿搭"]
-        lines.append(outfit.full_text(self._outfit))
+        lines.append(outfit.full_text(self._outfit) if show_private else outfit.public_text(self._outfit))
         if self._outfit.get("updated_at"):
             lines.append(f"更新时间：{str(self._outfit['updated_at'])[:16].replace('T', ' ')}")
+        if not show_private:
+            return "\n".join(lines)
         if self._outfit.get("source_image"):
             lines.append(f"参考图：{self._outfit['source_image']}")
         pending = self._outfit.get("pending")
@@ -1081,7 +1083,7 @@ class FactLedger(Star):
             lines.append("（有一套图里的穿搭待确认：/穿搭 确认 或 /穿搭 取消）")
         return "\n".join(lines)
 
-    def _format_outfit_history(self) -> str:
+    def _format_outfit_history(self, show_private: bool = False) -> str:
         history = self._outfit.get("history") or []
         if not history:
             return "还没有换装记录。"
@@ -1092,12 +1094,16 @@ class FactLedger(Star):
                 continue
             parts = []
             for slot, detail in changes.items():
+                if not show_private and slot not in outfit.PUBLIC_SLOTS:
+                    continue
                 if isinstance(detail, dict):
                     parts.append(f"{slot} {detail.get('from', '')}→{detail.get('to', '')}")
+            if not parts:
+                continue
             stamp = str(entry.get("at") or "")[:16].replace("T", " ")
-            reason = str(entry.get("reason") or "")
+            reason = str(entry.get("reason") or "") if show_private else ""
             lines.append(f"· {stamp} {'、'.join(parts)}" + (f"（{reason}）" if reason else ""))
-        return "\n".join(lines)
+        return "\n".join(lines) if len(lines) > 1 else "还没有可查看的换装记录。"
 
     async def _apply_outfit(self, changes: dict[str, str], reason: str, source: str = "chat", image: str = "") -> str:
         changed = outfit.apply(self._outfit, changes, reason=reason, source=source, image=image)
@@ -1636,6 +1642,20 @@ class FactLedger(Star):
 
     # ---------------- 指令 ----------------
 
+    @staticmethod
+    def _command_args(event: AstrMessageEvent, names: tuple[str, ...]) -> tuple[str, list[str]]:
+        """只在解析副本中移除 QQ Tools 追加的本条消息编号，保留原事件供引用回复。"""
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        message_id = getattr(getattr(event, "message_obj", None), "message_id", None)
+        if message_id is not None:
+            raw = raw.removesuffix(f" [MSG_ID:{message_id}]")
+        for name in names:
+            if raw.startswith(("/" + name, name)):
+                raw = raw.removeprefix("/").removeprefix(name)
+                break
+        parts = raw.split()
+        return (parts[0], parts[1:]) if parts else ("", [])
+
     @filter.command("技能进度", alias={"技能"})
     async def cmd_skill_progress(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
         """查看在练的技能、熟练度、节奏和每日上限。"""
@@ -1649,19 +1669,12 @@ class FactLedger(Star):
         if not bool(self._cfg("enabled", True)):
             yield event.plain_result("成长台账已停用。")
             return
-        raw = str(getattr(event, "message_str", "") or "").strip()
-        for prefix in ("/衣服", "/穿搭", "衣服", "穿搭"):
-            if raw.startswith(prefix):
-                raw = raw[len(prefix):].strip()
-                break
-        parts = raw.split()
-        sub = parts[0] if parts else ""
-        args = parts[1:]
+        sub, args = self._command_args(event, ("穿搭", "衣服"))
         if not sub:
-            yield event.plain_result(self._format_outfit())
+            yield event.plain_result(self._format_outfit(self._can_read_private(event)))
             return
         if sub in ("历史", "记录"):
-            yield event.plain_result(self._format_outfit_history())
+            yield event.plain_result(self._format_outfit_history(self._can_read_private(event)))
             return
         if not self._is_admin(event):
             yield event.plain_result("只有管理员能改穿搭。查看用 /穿搭。")
@@ -1701,14 +1714,7 @@ class FactLedger(Star):
     async def cmd_ledger(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
         """查看/维护成长台账。"""
         self._maybe_reload_config()
-        raw = str(getattr(event, "message_str", "") or "").strip()
-        for prefix in ("/成长台账", "/台账", "成长台账", "台账"):
-            if raw.startswith(prefix):
-                raw = raw[len(prefix):].strip()
-                break
-        parts = raw.split()
-        sub = parts[0] if parts else ""
-        args = parts[1:]
+        sub, args = self._command_args(event, ("成长台账", "台账"))
 
         if not bool(self._cfg("enabled", True)):
             yield event.plain_result("成长台账已停用。")
