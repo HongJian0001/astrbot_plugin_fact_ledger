@@ -16,10 +16,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import uuid
 from typing import Any, AsyncGenerator
+
+try:
+    import aiohttp
+except Exception:  # pragma: no cover
+    aiohttp = None  # type: ignore
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -41,7 +47,9 @@ try:
 except Exception:  # pragma: no cover
     TextPart = None  # type: ignore
 
-from . import ledger
+from . import ledger, outfit
+
+OUTFIT_IMAGE_INTENTS = ("换上", "穿这套", "换这套", "穿这身", "换这身", "换上这套", "换上这身", "穿一下这套", "换一下这套")
 
 PLUGIN_NAME = "astrbot_plugin_fact_ledger"
 
@@ -101,6 +109,15 @@ LEDGER_RULES = (
     "但不要假装练了、不要为了涨熟练度编造练习。"
     "**改频率**：主人明确要求（「改成每周五次」）就直接调用 fact_ledger_set_frequency，不要提提案——主人的指令本身就是同意；"
     "只有她自己想改时，才调用 fact_task_propose_frequency 提提案，等主人同意。"
+    "**穿搭快照**：9 个固定槽位（内衣/外套/上衣/内裤/丝袜/装饰/下装/袜子/鞋子），没穿的那格写「无」，永远填满 9 格。"
+    "只有聊天里明确发生的换装才更新："
+    "① 主人发来穿搭图片并说「换上/穿这套/换这套/这身」→ 先看懂图，调用 outfit_propose 把 9 格填全（图里看不清的写「无」），"
+    "然后只问一句「要换上这套吗？」，等主人确认后再调用 outfit_confirm；此时**不要**调用 generate_selfie/generate_image——"
+    "生图插件那句「像人还是像衣服」是另一条线，只有主人明确要你画图/自拍时才走。"
+    "② 主人明确要你画图/自拍（「照这个画一张」等）→ 走生图流程，不要调用 outfit_propose/outfit_confirm。"
+    "③ 聊天里明确换装（「把鞋子换成…」「我换上睡衣了」）→ 调用 outfit_change / outfit_change_many，"
+    "并用一句话告诉主人换了哪几件。"
+    "只提到、计划、假设都不改快照；不要编造换装，也不要在聊天里播报整张快照表。"
     "</fact_ledger_rules>"
 )
 
@@ -113,6 +130,10 @@ class FactLedger(Star):
         self.ledger_path = os.path.join(str(data_dir), "ledger.json")
         self._lock = asyncio.Lock()
         self._data = ledger.load_ledger(self.ledger_path)
+        self.outfit_path = os.path.join(str(data_dir), "outfit.json")
+        self._outfit = outfit.load(self.outfit_path)
+        self._outfit_images_dir = os.path.join(str(data_dir), "outfit_images")
+        self._pending_outfit_images: dict[str, str] = {}
         self._synced: dict[str, tuple] = {}
         self._warned: set[str] = set()
         self._practice_turns: dict[str, str] = {}
@@ -852,6 +873,7 @@ class FactLedger(Star):
                 return
             self._maybe_reload_config()
             await self._apply_decay()
+            await self._capture_outfit_image(event)
             require_confirm = bool(self._cfg("require_confirm", True))
             if not require_confirm:
                 await self._advance_due()
@@ -865,10 +887,289 @@ class FactLedger(Star):
                 pending = self._pending_hint()
                 if pending:
                     text = (text + "\n" + pending) if text else pending
+            outfit_hint = self._outfit_injection(event)
+            if outfit_hint:
+                text = (text + "\n" + outfit_hint) if text else outfit_hint
             if text:
                 self._inject_text(req, text)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"{LOG} 注入失败: {exc}")
+
+    # ---------------- 穿搭快照 ----------------
+
+    def _save_outfit(self) -> None:
+        outfit.save(self.outfit_path, self._outfit)
+
+    def _outfit_injection(self, event: AstrMessageEvent) -> str:
+        """私密槽位只在主人私聊注入；待确认的图片穿搭也给一句提示。"""
+        lines: list[str] = []
+        if self._outfit.get("updated_at") and self._can_read_private(event):
+            lines.append(
+                f"<outfit_private>私密穿搭（仅私聊，绝不在群聊提）：{outfit.private_text(self._outfit)}</outfit_private>"
+            )
+        pending = self._outfit.get("pending")
+        if isinstance(pending, dict) and pending.get("slots"):
+            lines.append(
+                "<outfit_pending>有一张穿搭图待确认：只问主人一句「要换上这套吗？」；"
+                "主人同意后调用 outfit_confirm()，拒绝就调用 outfit_discard()。别在这时画图。</outfit_pending>"
+            )
+        return "\n".join(lines)
+
+    async def _sync_outfit_memory(self) -> bool:
+        """把公开槽位（不含内衣/内裤/丝袜）upsert 成核心记忆「当前穿搭」。"""
+        service = self._memory_service()
+        if service is None:
+            self._warn_once("找不到 memory_companion 的 service，穿搭未写入核心记忆")
+            return False
+        target_id = str(self._cfg("memory_sync_target_id", "") or "").strip()
+        if not target_id:
+            return False
+        label = "当前穿搭"
+        blocks: list[Any] = []
+        try:
+            blocks = list(await service.list_core_memory_blocks())
+        except Exception:
+            blocks = []
+        existing = None
+        for block in blocks:
+            metadata = getattr(block, "metadata", {}) or {}
+            if str(metadata.get("core_label") or "") == label:
+                existing = block
+                break
+        content = outfit.memory_block(self._outfit)
+        payload = {
+            "label": label,
+            "content": content,
+            "kind": "state",
+            "scope": "private",
+            "target_id": target_id,
+            "bot_id": str(self._cfg("memory_sync_bot_id", "") or "").strip() or "self",
+            "persona_id": str(self._cfg("memory_sync_persona_id", "") or "").strip(),
+            "priority": 92,
+            "enabled": True,
+        }
+        if existing is not None:
+            metadata = getattr(existing, "metadata", {}) or {}
+            payload["id"] = getattr(existing, "id", "")
+            try:
+                payload["expected_revision"] = int(metadata.get("core_revision") or 0)
+            except (TypeError, ValueError):
+                payload["expected_revision"] = 0
+        try:
+            result = await service.save_core_memory_block(payload)
+            if isinstance(result, dict) and result.get("code") == "label_conflict":
+                payload.pop("id", None)
+                payload.pop("expected_revision", None)
+                payload["label"] = "当前穿搭（台账）"
+                result = await service.save_core_memory_block(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{LOG} 穿搭写入核心记忆失败: {exc}")
+            return False
+        ok = bool(isinstance(result, dict) and result.get("ok"))
+        if ok:
+            logger.info(f"{LOG} 穿搭已写入核心记忆: {content[:60]}")
+        else:
+            self._warn_once(f"穿搭写入核心记忆失败: {result}")
+        return ok
+
+    def _event_image_refs(self, event: AstrMessageEvent) -> list[str]:
+        refs: list[str] = []
+        try:
+            messages = list(event.get_messages() or [])
+        except Exception:
+            messages = []
+        for comp in messages:
+            if type(comp).__name__ != "Image":
+                continue
+            ref = (
+                getattr(comp, "path", None)
+                or getattr(comp, "file", None)
+                or getattr(comp, "file_path", None)
+                or getattr(comp, "url", None)
+            )
+            if ref:
+                refs.append(str(ref))
+        return refs
+
+    async def _capture_outfit_image(self, event: AstrMessageEvent) -> None:
+        """主人发穿搭图并说「换上/穿这套」时，先把图存到本地。"""
+        text = str(getattr(event, "message_str", "") or "")
+        if not any(key in text for key in OUTFIT_IMAGE_INTENTS):
+            return
+        refs = self._event_image_refs(event)
+        if not refs:
+            return
+        ref = refs[0]
+        turn = self._turn_id(event) or f"t{int(time.time())}"
+        stamp = outfit.now_local().strftime("%Y%m%d_%H%M%S")
+        low = ref.lower()
+        ext = ".jpg"
+        for suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+            if suffix in low:
+                ext = suffix
+                break
+        dest = os.path.join(self._outfit_images_dir, f"{stamp}_{turn[-6:]}{ext}")
+        try:
+            os.makedirs(self._outfit_images_dir, exist_ok=True)
+            if os.path.exists(ref):
+                shutil.copyfile(ref, dest)
+            elif ref.startswith(("http://", "https://")) and aiohttp is not None:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(ref, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                        if resp.status != 200:
+                            return
+                        with open(dest, "wb") as handle:
+                            handle.write(await resp.read())
+            else:
+                return
+            self._pending_outfit_images[turn] = dest
+            logger.info(f"{LOG} 已保存穿搭参考图: {dest}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{LOG} 保存穿搭图失败: {exc}")
+
+    def _format_outfit(self) -> str:
+        lines = ["👗 当前穿搭"]
+        lines.append(outfit.full_text(self._outfit))
+        if self._outfit.get("updated_at"):
+            lines.append(f"更新时间：{str(self._outfit['updated_at'])[:16].replace('T', ' ')}")
+        if self._outfit.get("source_image"):
+            lines.append(f"参考图：{self._outfit['source_image']}")
+        pending = self._outfit.get("pending")
+        if isinstance(pending, dict) and pending.get("slots"):
+            lines.append("")
+            lines.append("（有一套图里的穿搭待确认：/穿搭 确认 或 /穿搭 取消）")
+        return "\n".join(lines)
+
+    def _format_outfit_history(self) -> str:
+        history = self._outfit.get("history") or []
+        if not history:
+            return "还没有换装记录。"
+        lines = ["👗 最近换装"]
+        for entry in history[-10:][::-1]:
+            changes = entry.get("changes") or {}
+            if not isinstance(changes, dict) or not changes:
+                continue
+            parts = []
+            for slot, detail in changes.items():
+                if isinstance(detail, dict):
+                    parts.append(f"{slot} {detail.get('from', '')}→{detail.get('to', '')}")
+            stamp = str(entry.get("at") or "")[:16].replace("T", " ")
+            reason = str(entry.get("reason") or "")
+            lines.append(f"· {stamp} {'、'.join(parts)}" + (f"（{reason}）" if reason else ""))
+        return "\n".join(lines)
+
+    async def _apply_outfit(self, changes: dict[str, str], reason: str, source: str = "chat", image: str = "") -> str:
+        changed = outfit.apply(self._outfit, changes, reason=reason, source=source, image=image)
+        self._save_outfit()
+        if not changed:
+            return "这套和现在穿的一样，没变化。"
+        await self._sync_outfit_memory()
+        return outfit.changed_summary(changed)
+
+    @filter.llm_tool(name="outfit_snapshot")
+    async def tool_outfit_snapshot(self, event: AstrMessageEvent) -> str:
+        """查看当前穿搭快照（9 格），仅主人私聊。"""
+        if not self._can_read_private(event):
+            return "这个只能由主人私聊我时看。"
+        return outfit.full_text(self._outfit)
+
+    @filter.llm_tool(name="outfit_propose")
+    async def tool_outfit_propose(self, event: AstrMessageEvent, changes: dict, reason: str = "") -> str:
+        """主人发来穿搭图让你换上时，先提议（不直接换），等主人确认。
+
+        Args:
+            changes (object): 9 个槽位到内容的映射，例如 {"内衣":"白色文胸","外套":"无","上衣":"白色衬衫","内裤":"无","丝袜":"无","装饰":"无","下装":"黑色短裙","袜子":"无","鞋子":"白色细高跟"}；没穿或看不清的写「无」。
+            reason (string): 说明，例如「主人发来一张穿搭图」。
+        """
+        if not self._can_read_private(event):
+            return "这个只能由主人私聊我时做。"
+        mapped, unknown = outfit.normalize_changes(changes)
+        if not mapped:
+            return "没有识别到任何槽位，请按 9 格填写（看不清的写「无」）。"
+        for slot in outfit.SLOTS:
+            mapped.setdefault(slot, outfit.EMPTY)
+        turn = self._turn_id(event)
+        image = self._pending_outfit_images.get(turn, "") if turn else ""
+        self._outfit["pending"] = {
+            "slots": mapped,
+            "reason": str(reason or "").strip() or "主人发来穿搭图",
+            "image": image,
+            "created_at": outfit.now_local().isoformat(timespec="seconds"),
+        }
+        self._save_outfit()
+        summary = "、".join(f"{slot} {mapped[slot]}" for slot in outfit.SLOTS)
+        return (
+            f"已记下这套（还没换）：{summary}。"
+            "现在只问主人一句「要换上这套吗？」，等主人确认；此时不要调用任何生图工具。"
+        )
+
+    @filter.llm_tool(name="outfit_confirm")
+    async def tool_outfit_confirm(self, event: AstrMessageEvent) -> str:
+        """主人确认后，把待确认的穿搭应用到快照。"""
+        if not self._can_read_private(event):
+            return "这个只能由主人私聊我时做。"
+        pending = self._outfit.get("pending")
+        if not isinstance(pending, dict) or not pending.get("slots"):
+            return "现在没有待确认的穿搭。"
+        image = str(pending.get("image") or "")
+        reason = str(pending.get("reason") or "主人确认换上")
+        changes = dict(pending.get("slots") or {})
+        changed = outfit.apply(
+            self._outfit, changes, reason=reason,
+            source="image" if image else "chat", image=image,
+        )
+        self._outfit["pending"] = None
+        self._save_outfit()
+        if changed:
+            await self._sync_outfit_memory()
+        if not changed:
+            return "这套和现在穿的一样，没变化。"
+        return (
+            f"换好了：{outfit.changed_summary(changed)}。"
+            "用一句话告诉主人换成了这几件即可，不用念全部 9 格。"
+        )
+
+    @filter.llm_tool(name="outfit_discard")
+    async def tool_outfit_discard(self, event: AstrMessageEvent) -> str:
+        """主人拒绝换上这套时，丢弃待确认的穿搭。"""
+        if not self._can_read_private(event):
+            return "这个只能由主人私聊我时做。"
+        self._outfit["pending"] = None
+        self._save_outfit()
+        return "好，这套不换，保持现在的穿搭。"
+
+    @filter.llm_tool(name="outfit_change")
+    async def tool_outfit_change(self, event: AstrMessageEvent, slot: str, value: str, reason: str = "") -> str:
+        """聊天里明确换掉某一格（例如把鞋子换成黑色高跟鞋）。
+
+        Args:
+            slot (string): 槽位名：内衣/外套/上衣/内裤/丝袜/装饰/下装/袜子/鞋子。
+            value (string): 新内容；脱掉就传「无」。
+            reason (string): 聊天依据，例如「主人说把鞋子换成黑色高跟鞋」。
+        """
+        if not self._can_read_private(event):
+            return "这个只能由主人私聊我时做。"
+        canonical = outfit.resolve_slot(slot)
+        if not canonical:
+            return f"不认识这个槽位「{slot}」。可用：{'/'.join(outfit.SLOTS)}"
+        summary = await self._apply_outfit({canonical: value}, reason or "对话换装")
+        return f"{summary}。用一句话告诉主人换了这件。"
+
+    @filter.llm_tool(name="outfit_change_many")
+    async def tool_outfit_change_many(self, event: AstrMessageEvent, changes: dict, reason: str = "") -> str:
+        """聊天里明确换了多件（例如「我换上睡衣了」）时一次改多格。
+
+        Args:
+            changes (object): 槽位到内容的映射，例如 {"上衣":"睡衣上衣","下装":"睡裤","鞋子":"无"}。
+            reason (string): 聊天依据。
+        """
+        if not self._can_read_private(event):
+            return "这个只能由主人私聊我时做。"
+        mapped, unknown = outfit.normalize_changes(changes)
+        if not mapped:
+            return f"没有识别到任何槽位。可用：{'/'.join(outfit.SLOTS)}"
+        summary = await self._apply_outfit(mapped, reason or "对话换装")
+        return f"{summary}。用一句话告诉主人换了哪几件。"
 
     # ---------------- LLM 工具 ----------------
 
@@ -1294,6 +1595,61 @@ class FactLedger(Star):
         """查看在练的技能、熟练度、节奏和每日上限。"""
         self._maybe_reload_config()
         yield event.plain_result(self._format_skill_progress())
+
+    @filter.command("穿搭", alias={"衣服"})
+    async def cmd_outfit(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
+        """查看/修改穿搭快照。"""
+        self._maybe_reload_config()
+        if not bool(self._cfg("enabled", True)):
+            yield event.plain_result("成长台账已停用。")
+            return
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        for prefix in ("/衣服", "/穿搭", "衣服", "穿搭"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):].strip()
+                break
+        parts = raw.split()
+        sub = parts[0] if parts else ""
+        args = parts[1:]
+        if not sub:
+            yield event.plain_result(self._format_outfit())
+            return
+        if sub in ("历史", "记录"):
+            yield event.plain_result(self._format_outfit_history())
+            return
+        if not self._is_admin(event):
+            yield event.plain_result("只有管理员能改穿搭。查看用 /穿搭。")
+            return
+        if sub == "改" and len(args) >= 2:
+            slot = outfit.resolve_slot(args[0])
+            if not slot:
+                yield event.plain_result(f"不认识这个槽位「{args[0]}」。可用：{'/'.join(outfit.SLOTS)}")
+                return
+            result = await self._apply_outfit({slot: " ".join(args[1:])}, "管理员指令修改", source="command")
+            yield event.plain_result(f"已改：{result}。")
+            return
+        if sub == "脱" and args:
+            slot = outfit.resolve_slot(args[0])
+            if not slot:
+                yield event.plain_result(f"不认识这个槽位「{args[0]}」。可用：{'/'.join(outfit.SLOTS)}")
+                return
+            result = await self._apply_outfit({slot: outfit.EMPTY}, f"管理员指令：脱掉{slot}", source="command")
+            yield event.plain_result(f"已改：{result}。")
+            return
+        if sub in ("确认", "换上"):
+            yield event.plain_result(await self.tool_outfit_confirm(event))
+            return
+        if sub in ("取消", "算了"):
+            yield event.plain_result(await self.tool_outfit_discard(event))
+            return
+        yield event.plain_result(
+            "用法：\n"
+            "/穿搭                       查看当前穿搭\n"
+            "/穿搭 改 <槽位> <内容>       例：/穿搭 改 鞋子 白色细高跟\n"
+            "/穿搭 脱 <槽位>              例：/穿搭 脱 袜子\n"
+            "/穿搭 确认 / 取消            处理待确认的图片穿搭\n"
+            "/穿搭 历史"
+        )
 
     @filter.command("台账", alias={"成长台账"})
     async def cmd_ledger(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
