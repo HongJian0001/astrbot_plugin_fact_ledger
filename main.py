@@ -49,8 +49,6 @@ except Exception:  # pragma: no cover
 
 from . import ledger, outfit
 
-OUTFIT_IMAGE_INTENTS = ("换上", "穿这套", "换这套", "穿这身", "换这身", "换上这套", "换上这身", "穿一下这套", "换一下这套")
-
 PLUGIN_NAME = "astrbot_plugin_fact_ledger"
 
 #: 配置页字段 -> (指标 key, 指标字段, 类型)
@@ -110,14 +108,19 @@ LEDGER_RULES = (
     "**改频率**：主人明确要求（「改成每周五次」）就直接调用 fact_ledger_set_frequency，不要提提案——主人的指令本身就是同意；"
     "只有她自己想改时，才调用 fact_task_propose_frequency 提提案，等主人同意。"
     "**穿搭快照**：9 个固定槽位（内衣/外套/上衣/内裤/丝袜/装饰/下装/袜子/鞋子），没穿的那格写「无」，永远填满 9 格。"
-    "只有聊天里明确发生的换装才更新："
-    "① 主人发来穿搭图片并说「换上/穿这套/换这套/这身」→ 先看懂图，调用 outfit_propose 把 9 格填全（图里看不清的写「无」），"
-    "然后只问一句「要换上这套吗？」，等主人确认后再调用 outfit_confirm；此时**不要**调用 generate_selfie/generate_image——"
-    "生图插件那句「像人还是像衣服」是另一条线，只有主人明确要你画图/自拍时才走。"
-    "② 主人明确要你画图/自拍（「照这个画一张」等）→ 走生图流程，不要调用 outfit_propose/outfit_confirm。"
-    "③ 聊天里明确换装（「把鞋子换成…」「我换上睡衣了」）→ 调用 outfit_change / outfit_change_many，"
+    "只有聊天里明确发生的换装才更新；只提到、计划、假设都不改快照，不要编造换装，也不要在聊天里播报整张快照表。"
+    "**图片参考与自拍协同（仅主人私聊）**：主人发来穿搭参考图（即使只发图没配文字，或用来生成自拍）→ "
+    "先看懂图，调用 outfit_propose 把 9 格填全（看不清的写「无」），只记为待确认，不要直接 outfit_confirm。"
+    "如果当前有自拍/生图工具（例如 generate_selfie）：原有自拍流程和台账快照**同时生效，二选一是不对的**。"
+    "完整保留原来的确认流程（问是否要穿，并问更想还原人 face 还是还原衣服 outfit，即像人/像衣服）；"
+    "台账直接沿用这套确认，**不要额外再问一遍「要换上这套吗」**。"
+    "主人确认穿上后，先调用 outfit_confirm 更新快照，再按主人选的脸/衣服优先级走原来的自拍生成流程；"
+    "只回答「像人」或「像衣服」也视为同意换上；如果主人已经说要穿但还没选优先级，就先 outfit_confirm，再继续原流程问更像人还是更像衣服。"
+    "主人拒绝就调用 outfit_discard，不生成图片。"
+    "如果当前没有自拍/生图工具：只走快照流程，问一次「要换上这套吗？」，同意就 outfit_confirm，拒绝就 outfit_discard，不画图。"
+    "与穿搭无关的截图、场景图等不要调用 outfit_propose。"
+    "聊天里明确换装（「把鞋子换成…」「我换上睡衣了」）→ 调用 outfit_change / outfit_change_many，"
     "并用一句话告诉主人换了哪几件。"
-    "只提到、计划、假设都不改快照；不要编造换装，也不要在聊天里播报整张快照表。"
     "</fact_ledger_rules>"
 )
 
@@ -134,6 +137,7 @@ class FactLedger(Star):
         self._outfit = outfit.load(self.outfit_path)
         self._outfit_images_dir = os.path.join(str(data_dir), "outfit_images")
         self._pending_outfit_images: dict[str, str] = {}
+        self._last_outfit_image = ""
         self._synced: dict[str, tuple] = {}
         self._warned: set[str] = set()
         self._practice_turns: dict[str, str] = {}
@@ -910,8 +914,22 @@ class FactLedger(Star):
         pending = self._outfit.get("pending")
         if isinstance(pending, dict) and pending.get("slots"):
             lines.append(
-                "<outfit_pending>有一张穿搭图待确认：只问主人一句「要换上这套吗？」；"
-                "主人同意后调用 outfit_confirm()，拒绝就调用 outfit_discard()。别在这时画图。</outfit_pending>"
+                "<outfit_pending>穿搭图已暂存为待确认（还没换）。如果主人本轮是在回答，就不要重复问："
+                "确认穿上就先调用 outfit_confirm()，再继续原有自拍/生图流程（有自拍工具时）；"
+                "拒绝就调用 outfit_discard()。如果还没问过：有自拍/生图工具时沿用原流程问是否要穿、"
+                "还原人(face)还是还原衣服(outfit)，不要额外重复问；没有自拍/生图工具时只问一次「要换上这套吗？」。"
+                "如果主人已经换了话题，就正常回应，不要强行追问，保留待确认即可。"
+                "</outfit_pending>"
+            )
+        turn = self._turn_id(event)
+        current_image = self._pending_outfit_images.get(turn, "") if turn else ""
+        pending_image = str(pending.get("image") or "") if isinstance(pending, dict) else ""
+        if self._can_read_private(event) and current_image and current_image != pending_image:
+            lines.append(
+                "<outfit_image_new>主人刚发来一张参考图，已保存。若图片与穿搭有关，"
+                "本轮先调用 outfit_propose 把 9 格填全并记为待确认；"
+                "同时保留原有自拍流程（有自拍/生图工具时），不要二选一。"
+                "与穿搭无关的截图或场景图不要调用 outfit_propose。</outfit_image_new>"
             )
         return "\n".join(lines)
 
@@ -991,16 +1009,37 @@ class FactLedger(Star):
                 refs.append(str(ref))
         return refs
 
+    def _prune_outfit_images(self, keep: int = 30) -> None:
+        try:
+            names = [
+                name for name in os.listdir(self._outfit_images_dir)
+                if not name.startswith(".")
+                and os.path.isfile(os.path.join(self._outfit_images_dir, name))
+            ]
+            names.sort(
+                key=lambda name: os.path.getmtime(os.path.join(self._outfit_images_dir, name)),
+                reverse=True,
+            )
+            for name in names[max(1, int(keep)):]:
+                try:
+                    os.remove(os.path.join(self._outfit_images_dir, name))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     async def _capture_outfit_image(self, event: AstrMessageEvent) -> None:
-        """主人发穿搭图并说「换上/穿这套」时，先把图存到本地。"""
-        text = str(getattr(event, "message_str", "") or "")
-        if not any(key in text for key in OUTFIT_IMAGE_INTENTS):
+        """主人私聊发图时先存成参考图；是不是穿搭由模型在 outfit_propose 里判断。"""
+        if not self._can_read_private(event):
             return
         refs = self._event_image_refs(event)
         if not refs:
             return
+        turn = self._turn_id(event)
+        if turn and turn in self._pending_outfit_images:
+            return
         ref = refs[0]
-        turn = self._turn_id(event) or f"t{int(time.time())}"
+        turn = turn or f"t{int(time.time())}"
         stamp = outfit.now_local().strftime("%Y%m%d_%H%M%S")
         low = ref.lower()
         ext = ".jpg"
@@ -1023,7 +1062,9 @@ class FactLedger(Star):
             else:
                 return
             self._pending_outfit_images[turn] = dest
-            logger.info(f"{LOG} 已保存穿搭参考图: {dest}")
+            self._last_outfit_image = dest
+            self._prune_outfit_images()
+            logger.info(f"{LOG} 已保存私聊参考图（待模型判断是否为穿搭）: {dest}")
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"{LOG} 保存穿搭图失败: {exc}")
 
@@ -1075,7 +1116,7 @@ class FactLedger(Star):
 
     @filter.llm_tool(name="outfit_propose")
     async def tool_outfit_propose(self, event: AstrMessageEvent, changes: dict, reason: str = "") -> str:
-        """主人发来穿搭图让你换上时，先提议（不直接换），等主人确认。
+        """主人私聊发来穿搭参考图（准备换上、用于自拍或只发图）时，先暂存 9 格快照（不直接换），等主人确认；有自拍/生图工具时同步走原流程，不替代它。
 
         Args:
             changes (object): 9 个槽位到内容的映射，例如 {"内衣":"白色文胸","外套":"无","上衣":"白色衬衫","内裤":"无","丝袜":"无","装饰":"无","下装":"黑色短裙","袜子":"无","鞋子":"白色细高跟"}；没穿或看不清的写「无」。
@@ -1090,6 +1131,7 @@ class FactLedger(Star):
             mapped.setdefault(slot, outfit.EMPTY)
         turn = self._turn_id(event)
         image = self._pending_outfit_images.get(turn, "") if turn else ""
+        image = image or self._last_outfit_image
         self._outfit["pending"] = {
             "slots": mapped,
             "reason": str(reason or "").strip() or "主人发来穿搭图",
@@ -1099,8 +1141,10 @@ class FactLedger(Star):
         self._save_outfit()
         summary = "、".join(f"{slot} {mapped[slot]}" for slot in outfit.SLOTS)
         return (
-            f"已记下这套（还没换）：{summary}。"
-            "现在只问主人一句「要换上这套吗？」，等主人确认；此时不要调用任何生图工具。"
+            f"已记下这套（还没换，待确认）：{summary}。"
+            "如果当前有自拍/生图工具：完整保留原来的自拍确认流程（是否要穿、还原人 face 还是还原衣服 outfit），"
+            "台账沿用这次确认，不要重复问；主人确认后先调用 outfit_confirm，再按原流程生成自拍，拒绝就调用 outfit_discard。"
+            "如果没有自拍/生图工具：只问一句「要换上这套吗？」，同意后调用 outfit_confirm，拒绝就调用 outfit_discard。"
         )
 
     @filter.llm_tool(name="outfit_confirm")
@@ -1127,6 +1171,8 @@ class FactLedger(Star):
         return (
             f"换好了：{outfit.changed_summary(changed)}。"
             "用一句话告诉主人换成了这几件即可，不用念全部 9 格。"
+            "如果这是图片换装/自拍流程且当前有自拍/生图工具：继续按原流程生成自拍；"
+            "主人已经选了还原人(face)或还原衣服(outfit)就直接调用生图工具，还没选就先问这一项，别重复问要不要穿。"
         )
 
     @filter.llm_tool(name="outfit_discard")
