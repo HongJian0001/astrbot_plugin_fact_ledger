@@ -45,7 +45,7 @@ def _empty_slots() -> dict[str, str]:
 
 def default_snapshot() -> dict[str, Any]:
     return {
-        "version": 1,
+        "version": 2,
         "slots": _empty_slots(),
         "updated_at": "",
         "source_image": "",
@@ -78,6 +78,11 @@ def load(path: str) -> dict[str, Any]:
     data["source_image"] = str(raw.get("source_image") or "")
     history = raw.get("history")
     data["history"] = [item for item in history if isinstance(item, dict)][-MAX_HISTORY:] if isinstance(history, list) else []
+    # 旧版无图换装会沿用更早的参考图。仅当末条记录能证明关联已过时才清除。
+    if raw.get("version", 1) == 1 and data["source_image"] and data["history"]:
+        last = data["history"][-1]
+        if last.get("at") == data["updated_at"] and not last.get("image"):
+            data["source_image"] = ""
     pending = raw.get("pending")
     data["pending"] = pending if isinstance(pending, dict) and pending.get("slots") else None
     return data
@@ -151,11 +156,12 @@ def apply(
         slots[slot] = new_value
         changed[slot] = new_value
         detail[slot] = {"from": old_value, "to": new_value}
-    now = now_local()
+    # 文字换装后原图不再代表整套穿搭。确认新图时，即使九格相同也更新关联。
+    if changed or image:
+        data["source_image"] = str(image or "")
     if changed:
+        now = now_local()
         data["updated_at"] = now.isoformat(timespec="seconds")
-        if image:
-            data["source_image"] = str(image)
         history = list(data.get("history") or [])
         history.append({
             "at": now.isoformat(timespec="seconds"),

@@ -18,7 +18,6 @@ import os
 import re
 import shutil
 import sys
-import time
 import uuid
 from typing import Any, AsyncGenerator
 
@@ -50,6 +49,7 @@ except Exception:  # pragma: no cover
 from . import ledger, outfit
 
 PLUGIN_NAME = "astrbot_plugin_fact_ledger"
+OUTFIT_IMAGE_KEY = f"{PLUGIN_NAME}.outfit_image"
 
 #: 配置页字段 -> (指标 key, 指标字段, 类型)
 CONFIG_FIELDS = (
@@ -136,8 +136,6 @@ class FactLedger(Star):
         self.outfit_path = os.path.join(str(data_dir), "outfit.json")
         self._outfit = outfit.load(self.outfit_path)
         self._outfit_images_dir = os.path.join(str(data_dir), "outfit_images")
-        self._pending_outfit_images: dict[str, str] = {}
-        self._last_outfit_image = ""
         self._synced: dict[str, tuple] = {}
         self._warned: set[str] = set()
         self._practice_turns: dict[str, str] = {}
@@ -921,8 +919,7 @@ class FactLedger(Star):
                 "如果主人已经换了话题，就正常回应，不要强行追问，保留待确认即可。"
                 "</outfit_pending>"
             )
-        turn = self._turn_id(event)
-        current_image = self._pending_outfit_images.get(turn, "") if turn else ""
+        current_image = self._event_outfit_image(event)
         pending_image = str(pending.get("image") or "") if isinstance(pending, dict) else ""
         if self._can_read_private(event) and current_image and current_image != pending_image:
             lines.append(
@@ -1028,6 +1025,13 @@ class FactLedger(Star):
         except OSError:
             pass
 
+    @staticmethod
+    def _event_outfit_image(event: AstrMessageEvent) -> str:
+        """图片只属于本条消息。跨轮确认时，图片路径由待确认记录保存。"""
+        raw_event = getattr(getattr(event, "context", None), "event", None) or event
+        getter = getattr(raw_event, "get_extra", None)
+        return str(getter(OUTFIT_IMAGE_KEY) or "") if callable(getter) else ""
+
     async def _capture_outfit_image(self, event: AstrMessageEvent) -> None:
         """主人私聊发图时先存成参考图；是不是穿搭由模型在 outfit_propose 里判断。"""
         if not self._can_read_private(event):
@@ -1035,11 +1039,9 @@ class FactLedger(Star):
         refs = self._event_image_refs(event)
         if not refs:
             return
-        turn = self._turn_id(event)
-        if turn and turn in self._pending_outfit_images:
+        if self._event_outfit_image(event):
             return
         ref = refs[0]
-        turn = turn or f"t{int(time.time())}"
         stamp = outfit.now_local().strftime("%Y%m%d_%H%M%S")
         low = ref.lower()
         ext = ".jpg"
@@ -1047,7 +1049,7 @@ class FactLedger(Star):
             if suffix in low:
                 ext = suffix
                 break
-        dest = os.path.join(self._outfit_images_dir, f"{stamp}_{turn[-6:]}{ext}")
+        dest = os.path.join(self._outfit_images_dir, f"{stamp}_{uuid.uuid4().hex[:12]}{ext}")
         try:
             os.makedirs(self._outfit_images_dir, exist_ok=True)
             if os.path.exists(ref):
@@ -1061,8 +1063,7 @@ class FactLedger(Star):
                             handle.write(await resp.read())
             else:
                 return
-            self._pending_outfit_images[turn] = dest
-            self._last_outfit_image = dest
+            event.set_extra(OUTFIT_IMAGE_KEY, dest)
             self._prune_outfit_images()
             logger.info(f"{LOG} 已保存私聊参考图（待模型判断是否为穿搭）: {dest}")
         except Exception as exc:  # noqa: BLE001
@@ -1073,10 +1074,10 @@ class FactLedger(Star):
         lines.append(outfit.full_text(self._outfit) if show_private else outfit.public_text(self._outfit))
         if self._outfit.get("updated_at"):
             lines.append(f"更新时间：{str(self._outfit['updated_at'])[:16].replace('T', ' ')}")
+        image = self._outfit.get("source_image")
+        lines.append("参考图：有" if image and os.path.isfile(image) else "参考图：无")
         if not show_private:
             return "\n".join(lines)
-        if self._outfit.get("source_image"):
-            lines.append(f"参考图：{self._outfit['source_image']}")
         pending = self._outfit.get("pending")
         if isinstance(pending, dict) and pending.get("slots"):
             lines.append("")
@@ -1135,9 +1136,7 @@ class FactLedger(Star):
             return "没有识别到任何槽位，请按 9 格填写（看不清的写「无」）。"
         for slot in outfit.SLOTS:
             mapped.setdefault(slot, outfit.EMPTY)
-        turn = self._turn_id(event)
-        image = self._pending_outfit_images.get(turn, "") if turn else ""
-        image = image or self._last_outfit_image
+        image = self._event_outfit_image(event)
         self._outfit["pending"] = {
             "slots": mapped,
             "reason": str(reason or "").strip() or "主人发来穿搭图",
